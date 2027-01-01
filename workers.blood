@@ -1,0 +1,129 @@
+namespace dfviewer
+
+priv linear struct ScanDesk {
+    inbox: std.sync.Channel<str>
+    walk: std.sync.Shared<std.sync.Mutex<ScanState>>
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>
+}
+
+priv linear struct RemovalDesk {
+    inbox: std.sync.Channel<Removal>
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>
+}
+
+priv linear struct AskDesk {
+    inbox: std.sync.Channel<Ask>
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>
+}
+
+/// Total and free bytes of the volume holding `path`.
+pub fn volume_space(path: str) -> Option<(u64, u64)> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/df")
+    for x in ["-k", "-P", path.clone()] { std.sys.arg(mut cmd, x) }
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
+    let lines = out.stdout.lines()
+    if lines.len() < 2 { return .None }
+    let cols = lines[1].split(" ").filter { c => !c.is_empty() }
+    if cols.len() < 4 { return .None }
+    let size: Option<u64> = try std.num.parse_u64(cols[1])
+    let free: Option<u64> = try std.num.parse_u64(cols[3])
+    if size is .Some(s) && free is .Some(f) { .Some((s * 1024, f * 1024)) } else { .None }
+}
+
+priv fn scan_desk(move d: ScanDesk) needs { std.os.Libc, std.sys.Clock, std.sys.Threads, std.sys.Process } {
+    let ScanDesk { inbox, walk, mail } = move d
+    while (try inbox.recv()) is .Ok(root) {
+        let result: Result<str, str> = match try scan(root, walk, 8) {
+            .Ok(_) => if walk.with_mutex({ mut s => s.cancel }) { .Err("Scan stopped") } else { .Ok(root.clone()) },
+            .Err(e) => .Err("Cannot scan $root: ${e.message()}")
+        }
+        let space = volume_space(root)
+        mail.with_mutex { mut m => m.scanned = .Some(result); m.volume = space }
+    }
+    inbox.release()
+    walk.release_mutex()
+    mail.release_mutex()
+}
+
+priv fn removal_desk(move d: RemovalDesk) needs { std.os.Libc, std.sys.Process } {
+    let RemovalDesk { inbox, mail } = move d
+    while (try inbox.recv()) is .Ok(job) {
+        for t in job.targets {
+            let o = delete_one(t, job.mode, job.home)
+            mail.with_mutex { mut m => m.outcomes.push(o) }
+        }
+        let space = volume_space(job.root)
+        mail.with_mutex { mut m => m.volume = space }
+    }
+    inbox.release()
+    mail.release_mutex()
+}
+
+priv fn ask_desk(move d: AskDesk) needs { std.sys.Process, std.sys.Clock } {
+    let AskDesk { inbox, mail } = move d
+    while (try inbox.recv()) is .Ok(req) {
+        let a = ask(req) { mail.with_mutex { mut m => m.stop_chat } }
+        mail.with_mutex { mut m => m.answer = .Some(a) }
+    }
+    inbox.release()
+    mail.release_mutex()
+}
+
+pub linear struct Crew {
+    hub: Hub
+    threads: Vec<std.sys.Thread<()>>
+}
+
+pub fn Crew.start() -> Crew needs { std.os.Libc, std.sys.Clock, std.sys.Threads, std.sys.Process } {
+    let walk = std.sync.Shared.new_mutex(ScanState {})
+    let mail = std.sync.Shared.new_mutex(Mail {})
+    let scans = std.sync.Channel.unbounded<str>()
+    let removals = std.sync.Channel.unbounded<Removal>()
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let hub = Hub { scans: scans.sink(), removals: removals.sink(), asks: asks.sink(), walk: walk.share(), mail: mail.share() }
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    let a = ScanDesk { inbox: move scans, walk: move walk, mail: mail.share() }
+    match std.sys.Thread.spawn(move a, { move d => scan_desk(move d) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => scan_desk_drop(move e.arg)
+    }
+    let b = RemovalDesk { inbox: move removals, mail: mail.share() }
+    match std.sys.Thread.spawn(move b, { move d => removal_desk(move d) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => { let RemovalDesk { inbox, mail: m } = move e.arg; inbox.release(); m.release_mutex() }
+    }
+    let c = AskDesk { inbox: move asks, mail: move mail }
+    match std.sys.Thread.spawn(move c, { move d => ask_desk(move d) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => { let AskDesk { inbox, mail: m } = move e.arg; inbox.release(); m.release_mutex() }
+    }
+    Crew { hub: move hub, threads: move threads }
+}
+
+priv fn scan_desk_drop(move d: ScanDesk) {
+    let ScanDesk { inbox, walk, mail } = move d
+    inbox.release()
+    walk.release_mutex()
+    mail.release_mutex()
+}
+
+/// Cancels running work, then waits for every thread. A delete in progress finishes first.
+pub fn Crew.stop(move c: Crew) {
+    let Crew { hub, threads } = move c
+    hub.walk.with_mutex { mut s => s.cancel = true }
+    hub.mail.with_mutex { mut m => m.stop_chat = true }
+    hub.scans.close()
+    hub.removals.close()
+    hub.asks.close()
+    threads.drain_with { move t => t.join() }
+    release_hub(move hub)
+}
+
+pub fn release_hub(move h: Hub) {
+    let Hub { walk, mail, scans, removals, asks } = move h
+    scans.release()
+    removals.release()
+    asks.release()
+    walk.release_mutex()
+    mail.release_mutex()
+}

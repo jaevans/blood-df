@@ -1,0 +1,155 @@
+namespace dfviewer
+
+pub const DATA_VOLUME: str = "/System/Volumes/Data"
+
+pub struct ScanState {
+    pub tree: Tree = Tree {}
+    pub queue: Vec<u32> = []
+    /// Directories queued or being read. Zero means the walk is complete.
+    pub pending: u64 = 0
+    pub files: u64 = 0
+    pub disk: u64 = 0
+    pub denied: u64 = 0
+    pub dev: u64 = 0
+    pub linked: Set<u64> = Set.new()
+    pub cancel: bool = false
+}
+
+
+priv struct Found {
+    name: str
+    node: Node
+    linked: bool
+}
+
+priv struct Listing {
+    found: Vec<Found> = []
+    small_files: u64 = 0
+    small_disk: u64 = 0
+    small_len: u64 = 0
+    denied: bool = false
+}
+
+pub fn node_of(st: std.sys.CStat) -> Node {
+    let m = std.sys.stat_meta(st)
+    let is_dir = m.kind is .Dir
+    Node {
+        is_dir
+        disk: std.sys.stat_blocks(st).to_u64() * 512
+        len: if is_dir { 0 } else { m.len }
+        mtime_ns: m.modified.ns
+        ino: m.inode
+        dev: m.dev
+        files: if is_dir { 0 } else { 1 }
+    }
+}
+
+priv fn read_dir(path: str, dev: u64) -> Listing needs { std.os.Libc } {
+    let out = Listing {}
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(path)?
+        defer dir.close_quiet()
+        let entries: Vec<std.sys.DirEntry> = []
+        dir.list_dir_into(mut entries)?
+        for e in entries {
+            let .Ok(st) = try dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW) else { continue }
+            let node = node_of(st)
+            // Another device is a mount point: a network share, disk image or snapshot.
+            if node.dev != dev { continue }
+            let nlink = std.sys.stat_meta(st).nlink
+            let linked = !node.is_dir && nlink > 1
+            if !node.is_dir && !linked && node.disk < SMALL_FILE {
+                out.small_files += 1
+                out.small_disk += node.disk
+                out.small_len += node.len
+            } else {
+                out.found.push(Found { name: e.name.clone(), node, linked })
+            }
+        }
+    } catch {
+        std.os.Errno { .. } => { out.denied = true }
+    }
+    out
+}
+
+priv fn merge(mut s: ScanState, id: u32, got: Listing) {
+    let d = id.to_u64()
+    s.tree.nodes[d].unreadable = got.denied
+    if got.denied { s.denied += 1 }
+    let small_files = got.small_files
+    let small_disk = got.small_disk
+    let small_len = got.small_len
+    for f in got.found {
+        let n = f.node
+        if f.linked {
+            // Hard links share one allocation, so only the first name seen is charged for it.
+            if !s.linked.insert(n.ino) { n.disk = 0 }
+            if n.disk < SMALL_FILE {
+                small_files += 1
+                small_disk += n.disk
+                small_len += n.len
+                continue
+            }
+        }
+        let kid = s.tree.add(id, f.name, n)
+        s.disk += n.disk
+        if n.is_dir {
+            s.queue.push(kid)
+            s.pending += 1
+        } else {
+            s.files += 1
+        }
+    }
+    s.tree.nodes[d].small_files = small_files
+    s.tree.nodes[d].small_disk = small_disk
+    s.tree.nodes[d].len += small_len
+    s.files += small_files
+    s.disk += small_disk
+    s.pending -= 1
+}
+
+priv enum Turn { Work { id: u32, path: str }, Wait, Stop }
+
+priv fn next_turn(mut s: ScanState) -> Turn {
+    if s.cancel || s.pending == 0 { return .Stop }
+    let .Ok(id) = try s.queue.pop() else { return .Wait }
+    .Work { id, path: s.tree.path(id) }
+}
+
+priv fn worker(move box: std.sync.Shared<std.sync.Mutex<ScanState>>) needs { std.os.Libc, std.sys.Clock } {
+    let dev = box.with_mutex { mut s => s.dev }
+    loop {
+        match box.with_mutex({ mut s => next_turn(mut s) }) {
+            .Stop => break,
+            .Wait => std.time.sleep(std.time.millis(1)),
+            .Work { id, path } => {
+                let got = read_dir(path, dev)
+                box.with_mutex { mut s => merge(mut s, id, got) }
+            }
+        }
+    }
+    box.release_mutex()
+}
+
+/// Walks `root` into `box` on `width` threads and returns once the walk ends or is cancelled.
+/// Stays on one volume and never follows symlinks.
+pub fn scan(root: str, box: std.sync.Shared<std.sync.Mutex<ScanState>>, width: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Threads } fails { std.os.Errno } {
+    let st = std.os.lstat(root)?
+    let top = node_of(st)
+    if !top.is_dir { fail std.os.Errno { code: std.os.ENOTDIR } }
+    box.with_mutex { mut s =>
+        s = ScanState { dev: top.dev, pending: 1, disk: top.disk, cancel: s.cancel }
+        s.tree = Tree.open(root, top)
+        s.queue.push(0u32)
+    }
+    let crew = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 1..width {
+        match std.sys.Thread.spawn(box.share(), { move b => worker(move b) }) {
+            .Ok(t) => crew.push_linear(move t),
+            .Err(e) => { e.arg.release_mutex() }
+        }
+    }
+    worker(box.share())
+    crew.drain_with { move t => t.join() }
+    box.with_mutex { mut s => if !s.cancel { s.tree.finish() } }
+}

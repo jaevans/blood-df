@@ -1,0 +1,323 @@
+namespace dfviewer
+
+pub const ROW_CAP: u64 = 300
+
+@derive(Copy, Eq)
+pub enum Tab { Folders, Largest }
+
+pub enum Msg {
+    Tick
+    Start
+    ScanPath { path: str }
+    ScanField
+    StopScan
+    Choose
+    PathEdit { change: ui.FieldChange }
+    Open { id: u32 }
+    Show { tab: Tab }
+    Focus { id: u32 }
+    Mark { id: u32 }
+    ClearMarks
+    Reveal
+    Confirm { mode: Mode }
+    Cancel
+    Delete
+    ChatEdit { change: ui.FieldChange }
+    Send
+    StopChat
+    NewChat
+}
+
+@derive(Copy, Eq)
+pub enum Who { You, Model, Note }
+
+pub struct Line {
+    pub who: Who
+    pub text: str
+}
+
+pub struct App {
+    pub home: str = ""
+    pub workdir: str = ""
+    pub config: Config = Config {}
+    pub tree: Tree = Tree {}
+    pub cwd: u32 = 0
+    pub tab: Tab = .Folders
+    pub rows: Vec<u32> = []
+    pub marked: Vec<u32> = []
+    pub focus: Option<u32> = .None
+    pub path: ui.TextField = ui.TextField {}
+    pub status: str = ""
+    pub scanning: bool = false
+    pub deleting: u64 = 0
+    pub thinking: bool = false
+    pub ticking: bool = false
+    pub seen_files: u64 = 0
+    pub seen_disk: u64 = 0
+    pub denied: u64 = 0
+    pub free: u64 = 0
+    pub size: u64 = 0
+    pub confirm: Option<Mode> = .None
+    pub freed: u64 = 0
+    pub failures: Vec<str> = []
+    pub chat: Vec<Line> = []
+    pub entry: ui.TextField = ui.TextField {}
+    pub session: str = ""
+}
+
+/// What the worker threads hand back to the window.
+pub struct Mail {
+    pub scanned: Option<Result<str, str>> = .None
+    pub outcomes: Vec<Outcome> = []
+    pub answer: Option<Answer> = .None
+    pub volume: Option<(u64, u64)> = .None
+    pub stop_chat: bool = false
+}
+
+pub struct Removal {
+    pub targets: Vec<Target> = []
+    pub mode: Mode = .Trash
+    pub home: str = ""
+    pub root: str = ""
+}
+
+pub linear struct Hub {
+    pub walk: std.sync.Shared<std.sync.Mutex<ScanState>>
+    pub mail: std.sync.Shared<std.sync.Mutex<Mail>>
+    pub scans: std.sync.Sink<str>
+    pub removals: std.sync.Sink<Removal>
+    pub asks: std.sync.Sink<Ask>
+}
+
+/// The items an action applies to: the checked ones, or else the highlighted one.
+pub fn App.picked(a: App) -> Vec<u32> {
+    if !a.marked.is_empty() { return a.tree.outermost(a.marked) }
+    if a.focus is .Some(id) { if !a.tree.is_gone(id) { return [id] } }
+    []
+}
+
+pub fn App.total(a: App, ids: Vec<u32>) -> u64 {
+    let n: u64 = 0
+    for id in ids { n += a.tree.nodes[id.to_u64()].disk }
+    n
+}
+
+pub fn App.busy(a: App) -> bool { a.scanning || a.deleting > 0 }
+
+pub fn App.refresh(mut a: App) {
+    if a.tree.nodes.is_empty() { a.rows = []; return }
+    a.rows = match a.tab {
+        .Folders => a.tree.children(a.cwd),
+        .Largest => a.tree.largest_files(a.cwd, ROW_CAP)
+    }
+}
+
+pub fn describe(a: App, id: u32) -> str {
+    let n = a.tree.nodes[id.to_u64()]
+    let kind = if n.is_dir { "folder" } else { "file" }
+    let out = "- ${std.json.encode(a.tree.path(id))} ($kind, ${human(n.disk)} on disk, ${human(n.len)} logical, modified ${when(n.mtime_ns)}"
+    if n.is_dir { out.push(", ${grouped(n.files)} files") }
+    out.push(")\n")
+    if n.is_dir {
+        let kids = a.tree.children(id)
+        for i in 0..std.num.min(kids.len(), 12) {
+            let k = a.tree.nodes[kids[i].to_u64()]
+            out.push("    - ${std.json.encode(a.tree.name(kids[i]))} ${human(k.disk)}\n")
+        }
+        if kids.len() > 12 { out.push("    - and ${kids.len() - 12} more\n") }
+    }
+    out
+}
+
+/// The request for `question`: selection metadata plus read access to the selected folders only.
+/// With nothing selected the current folder is described but not opened to the model.
+pub fn App.compose(a: App, question: str) -> Ask {
+    let ids = a.picked()
+    let prompt = ""
+    let folders: Vec<str> = []
+    if a.config.backend != "claude" {
+        prompt.push(SYSTEM_PROMPT)
+        for l in a.chat {
+            match l.who {
+                .You => prompt.push("\nUser: ${l.text}\n"),
+                .Model => prompt.push("\nYou: ${l.text}\n"),
+                .Note => {}
+            }
+        }
+        prompt.push("\n")
+    }
+    if ids.is_empty() {
+        if !a.tree.nodes.is_empty() { prompt.push("Nothing is selected. Current folder:\n${describe(a, a.cwd)}") }
+    } else {
+        prompt.push("Selected items:\n")
+        for i in 0..std.num.min(ids.len(), 40) { prompt.push(describe(a, ids[i])) }
+        if ids.len() > 40 { prompt.push("- and ${ids.len() - 40} more\n") }
+        for id in ids { if a.tree.nodes[id.to_u64()].is_dir { folders.push(a.tree.path(id)) } }
+    }
+    prompt.push("\nQuestion: $question\n")
+    Ask { config: a.config.clone(), prompt, folders, session: a.session.clone(), workdir: a.workdir.clone(), home: a.home.clone() }
+}
+
+priv fn wake(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.ticking { return }
+    a.ticking = true
+    cmds.after(std.time.millis(120), .Tick)
+}
+
+priv fn begin_scan(mut a: App, path: str, mut cmds: ui.Cmds<Msg>, hub: Hub) needs { std.os.Libc } {
+    if a.busy() { return }
+    let typed = path.trim()
+    let full = if typed == "~" { a.home.clone() } else if typed.starts_with("~/") { "${a.home}${typed[1..typed.len()]}" } else { typed.clone() }
+    let root = match try canonical_root(full) {
+        .Ok(p) => p,
+        .Err(e) => { a.status = "Cannot open $full: ${e.message()}"; return }
+    }
+    hub.walk.with_mutex { mut s => s = ScanState {} }
+    a.path.set(root)
+    a.scanning = true
+    a.seen_files = 0
+    a.seen_disk = 0
+    a.status = ""
+    if hub.scans.send(root) is .Err(_) { a.scanning = false }
+    wake(mut a, mut cmds)
+}
+
+priv fn finish_scan(mut a: App, done: Result<str, str>, hub: Hub) {
+    a.scanning = false
+    match done {
+        .Err(why) => { a.status = why.clone() }
+        .Ok(_) => {
+            let (tree, denied) = hub.walk.with_mutex { mut s => (std.mem.replace(mut s.tree, Tree {}), s.denied) }
+            a.tree = tree
+            a.denied = denied
+            a.cwd = 0
+            a.marked = []
+            a.focus = .None
+            a.refresh()
+        }
+    }
+}
+
+priv fn apply_outcomes(mut a: App, done: Vec<Outcome>) {
+    for o in done {
+        a.deleting = a.deleting.saturating_sub(1)
+        match o.error {
+            .Some(why) => a.failures.push("${o.path}: $why"),
+            .None => {
+                a.freed += a.tree.nodes[o.id.to_u64()].disk
+                a.tree.remove(o.id)
+            }
+        }
+    }
+    a.marked = a.tree.outermost(a.marked)
+    if a.focus is .Some(id) { if a.tree.is_gone(id) { a.focus = .None } }
+    while a.cwd != 0u32 && a.tree.is_gone(a.cwd) { a.cwd = a.tree.nodes[a.cwd.to_u64()].parent }
+    if a.deleting == 0 {
+        let verb = if a.confirm is .Some(.Permanent) { "Deleted" } else { "Moved to Trash:" }
+        a.status = "$verb ${human(a.freed)}"
+        if !a.failures.is_empty() { a.status.push(". ${a.failures.len()} failed: ${a.failures[0]}") }
+        a.confirm = .None
+    }
+    a.refresh()
+}
+
+priv fn poll(mut a: App, mut cmds: ui.Cmds<Msg>, hub: Hub) {
+    a.ticking = false
+    let got = hub.mail.with_mutex { mut m =>
+        let stop = m.stop_chat
+        std.mem.replace(mut m, Mail { stop_chat: stop })
+    }
+    if a.scanning {
+        hub.walk.with_mutex { mut s =>
+            a.seen_files = s.files
+            a.seen_disk = s.disk
+        }
+    }
+    if got.scanned is .Some(done) { finish_scan(mut a, done, hub) }
+    if !got.outcomes.is_empty() { apply_outcomes(mut a, got.outcomes) }
+    if got.volume is .Some(v) { a.size = v.0; a.free = v.1 }
+    if got.answer is .Some(ans) {
+        a.thinking = false
+        if !ans.session.is_empty() { a.session = ans.session.clone() }
+        a.chat.push(Line { who: if ans.failed { .Note } else { .Model }, text: ans.text.clone() })
+    }
+    if a.busy() || a.thinking || a.size == 0 { wake(mut a, mut cmds) }
+}
+
+priv fn begin_delete(mut a: App, mut cmds: ui.Cmds<Msg>, hub: Hub) {
+    let .Some(mode) = a.confirm else { return }
+    if a.busy() { return }
+    let job = Removal { mode, home: a.home.clone(), root: a.tree.root.clone() }
+    for id in a.picked() {
+        if id == 0u32 { continue }
+        let n = a.tree.nodes[id.to_u64()]
+        job.targets.push(Target { id, path: a.tree.path(id), ino: n.ino, dev: n.dev })
+    }
+    if job.targets.is_empty() { a.confirm = .None; return }
+    a.deleting = job.targets.len()
+    a.freed = 0
+    a.failures = []
+    if hub.removals.send(move job) is .Err(_) { a.deleting = 0 }
+    wake(mut a, mut cmds)
+}
+
+priv fn begin_ask(mut a: App, mut cmds: ui.Cmds<Msg>, hub: Hub) {
+    if a.thinking { return }
+    let typed = a.entry.value.trim().clone()
+    let question = if typed.is_empty() { "Can this be cleaned up safely?" } else { typed }
+    let req = a.compose(question)
+    a.chat.push(Line { who: .You, text: question })
+    a.entry.set("")
+    hub.mail.with_mutex { mut m => m.stop_chat = false }
+    a.thinking = true
+    if hub.asks.send(move req) is .Err(_) { a.thinking = false }
+    wake(mut a, mut cmds)
+}
+
+pub fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, hub: Hub) needs { std.os.Libc, ui.desktop.Host } {
+    match move msg {
+        .Tick => poll(mut a, mut cmds, hub),
+        .Start => begin_scan(mut a, a.path.value.clone(), mut cmds, hub),
+        .ScanPath { path } => begin_scan(mut a, path, mut cmds, hub),
+        .ScanField => begin_scan(mut a, a.path.value.clone(), mut cmds, hub),
+        .StopScan => hub.walk.with_mutex { mut s => s.cancel = true },
+        .Choose => {
+            let opts = ui.desktop.OpenFileOptions { title: .Some("Choose a folder to scan"), can_choose_files: false, can_choose_directories: true }
+            let chosen: Option<Option<Vec<str>>> = try ui.desktop.open_files(opts)
+            if chosen is .Some(.Some(list)) { if !list.is_empty() { begin_scan(mut a, list[0].clone(), mut cmds, hub) } }
+        }
+        .PathEdit { change } => { let _ = a.path.apply_change(change) }
+        .Open { id } => {
+            if a.tree.nodes[id.to_u64()].is_dir && !a.tree.is_gone(id) {
+                a.cwd = id
+                a.focus = .None
+                a.refresh()
+            }
+        }
+        .Show { tab } => { a.tab = tab; a.refresh() }
+        .Focus { id } => {
+            let again = a.focus is .Some(f) && f == id
+            if again && a.tree.nodes[id.to_u64()].is_dir { a.cwd = id; a.focus = .None; a.refresh() } else { a.focus = .Some(id) }
+        }
+        .Mark { id } => {
+            if a.deleting > 0 { return }
+            let kept = a.marked.filter { x => x != id }
+            if kept.len() == a.marked.len() { a.marked.push(id) } else { a.marked = kept }
+        }
+        .ClearMarks => if a.deleting == 0 { a.marked = [] },
+        .Reveal => {
+            let ids = a.picked()
+            if !ids.is_empty() {
+                let shown: Option<()> = try ui.desktop.reveal_file(a.tree.path(ids[0]))
+                if shown.is_none() { a.status = "Finder could not show that item" }
+            }
+        }
+        .Confirm { mode } => if !a.busy() && !a.picked().is_empty() { a.confirm = .Some(mode) },
+        .Cancel => if a.deleting == 0 { a.confirm = .None },
+        .Delete => begin_delete(mut a, mut cmds, hub),
+        .ChatEdit { change } => { let _ = a.entry.apply_change(change) }
+        .Send => begin_ask(mut a, mut cmds, hub),
+        .StopChat => hub.mail.with_mutex { mut m => m.stop_chat = true },
+        .NewChat => if !a.thinking { a.chat = []; a.session = "" }
+    }
+}

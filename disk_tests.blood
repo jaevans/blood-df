@@ -1,0 +1,68 @@
+namespace dfviewer
+
+priv fn write(path: str, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, Vec.filled(n, 1))?
+}
+
+priv fn target(path: str) -> Target needs { std.os.Libc } fails { std.os.Errno } {
+    let n = node_of(std.os.lstat(path)?)
+    Target { id: 1, path: path.clone(), ino: n.ino, dev: n.dev }
+}
+
+test "scan skips symlinks and counts hard links once" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live } {
+        std.r#test.with_temp_dir("dfv") { raw =>
+            let dir = canonical_root(raw)?
+            std.sys.Fs.make_dir_all("$dir/t/sub")?
+            std.sys.Fs.make_dir_all("$dir/outside")?
+            write("$dir/outside/huge", 900_000)?
+            write("$dir/t/sub/a", 200_000)?
+            write("$dir/t/tiny", 10)?
+            std.os.link("$dir/t/sub/a", "$dir/t/b")?
+            std.os.symlink("$dir/outside", "$dir/t/link")?
+            let box = std.sync.Shared.new_mutex(ScanState {})
+            defer box.release_mutex()
+            scan("$dir/t", box, 4)?
+            box.with_mutex { mut s =>
+                assert s.pending == 0
+                assert s.tree.nodes[0].files == 4
+                assert s.tree.nodes[0].disk < 300_000
+                assert s.tree.nodes[0].disk >= 200_000
+            }
+        }?
+    }
+}
+
+test "permanent delete never follows links and refuses changed files" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("dfv") { raw =>
+            let dir = canonical_root(raw)?
+            std.sys.Fs.make_dir_all("$dir/keep")?
+            std.sys.Fs.make_dir_all("$dir/doomed/deep")?
+            write("$dir/keep/precious", 5)?
+            write("$dir/doomed/deep/x", 5)?
+            std.os.symlink("$dir/keep", "$dir/doomed/link")?
+            let t = target("$dir/doomed")?
+            let wrong = Target { id: 1, path: t.path.clone(), ino: t.ino + 1, dev: t.dev }
+            assert delete_one(wrong, .Permanent, "/Users/nobody").error.is_some()
+            assert std.sys.Fs.exists("$dir/doomed/deep/x")?
+            assert delete_one(t, .Permanent, "$dir/doomed/deep").error.is_some()
+            assert std.sys.Fs.exists("$dir/doomed/deep/x")?
+            assert delete_one(t, .Permanent, "/Users/nobody").error.is_none()
+            assert !std.sys.Fs.exists("$dir/doomed")?
+            assert std.sys.Fs.exists("$dir/keep/precious")?
+        }?
+    }
+}
+
+test "command backend answers, stops and reports a missing program" {
+    provide { std.sys.Host } {
+        let cat = Ask { config: Config { backend: "command", program: "/bin/cat" }, prompt: "hello", workdir: "/" }
+        let a = ask(cat) { false }
+        assert a.text == "hello" && !a.failed
+        let slow = Ask { config: Config { backend: "command", program: "/bin/sleep", args: ["20"] }, workdir: "/" }
+        assert ask(slow) { true }.text == "Stopped."
+        let none = Ask { config: Config { backend: "command", program: "/no/such" }, workdir: "/" }
+        assert ask(none) { false }.failed
+    }
+}

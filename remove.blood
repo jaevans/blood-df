@@ -1,0 +1,108 @@
+namespace dfviewer
+
+@derive(Copy, Eq)
+pub enum Mode { Trash, Permanent }
+
+pub struct Target {
+    pub id: u32
+    pub path: str
+    pub ino: u64
+    pub dev: u64
+}
+
+pub struct Outcome {
+    pub id: u32
+    pub path: str
+    pub error: Option<str> = .None
+}
+
+priv fn depth(path: str) -> u64 {
+    let n: u64 = 0
+    for part in path.split("/") { if !part.is_empty() { n += 1 } }
+    n
+}
+
+priv fn beneath(path: str, dir: str) -> bool {
+    path == dir || path.starts_with("$dir/")
+}
+
+/// Why `path` must not be deleted, or `.None` when deletion is allowed. `path` is absolute and
+/// canonical (see `canonical_root`).
+pub fn protected(path: str, home: str) -> Option<str> {
+    let p = if path.starts_with("$DATA_VOLUME/") { path[DATA_VOLUME.len()..path.len()].clone() } else { path.clone() }
+    if p.split("/").contains("..") || !p.starts_with("/") { return .Some("not a plain absolute path") }
+    if depth(p) < 2 || p == DATA_VOLUME { return .Some("top-level system folder") }
+    for dir in ["/System", "/bin", "/sbin", "/dev", "/cores", "/private/etc", "/private/var/db", "/private/var/vm", "/Library/Apple"] {
+        if beneath(p, dir) { return .Some("part of macOS") }
+    }
+    if beneath(p, "/usr") && !p.starts_with("/usr/local/") { return .Some("part of macOS") }
+    if beneath(p, "/private") && depth(p) < 3 { return .Some("part of macOS") }
+    if beneath(p, "/Users") && depth(p) < 3 { return .Some("a whole home folder") }
+    if beneath(home, p) { return .Some("contains your home folder") }
+    for name in ["Library", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Applications", "Public", ".Trash"] {
+        if p == "$home/$name" { return .Some("a standard home folder; delete items inside it instead") }
+    }
+    for name in ["Application Support", "Containers", "Group Containers", "Preferences", "Caches", "Mobile Documents", "Mail", "Messages", "Photos"] {
+        if p == "$home/Library/$name" { return .Some("a standard Library folder; delete items inside it instead") }
+    }
+    for name in ["Library/Keychains", ".ssh", ".gnupg"] {
+        if beneath(p, "$home/$name") { return .Some("holds keys or passwords") }
+    }
+    .None
+}
+
+/// The on-disk spelling of `path` with symlinks resolved, so `protected` compares like with like
+/// on a case-insensitive volume.
+pub fn canonical_root(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.physical_path(path)?
+}
+
+priv fn explain(e: std.os.Errno) -> str {
+    if e.code == std.os.EPERM || e.code == std.os.EACCES {
+        "macOS refused permission (Full Disk Access or ownership)"
+    } else {
+        e.message()
+    }
+}
+
+priv fn still_there(path: str) -> bool needs { std.os.Libc } {
+    (try std.os.lstat(path)) is .Ok(_)
+}
+
+/// Deletes one target. Refuses when the path no longer names the file that was scanned.
+pub fn delete_one(t: Target, mode: Mode, home: str) -> Outcome needs { std.os.Libc, std.sys.Process } {
+    let out = Outcome { id: t.id, path: t.path.clone() }
+    if protected(t.path, home) is .Some(why) {
+        out.error = .Some("protected: $why")
+        return out
+    }
+    let st = match try std.os.lstat(t.path) {
+        .Ok(s) => s,
+        .Err(e) => { out.error = .Some(explain(e)); return out }
+    }
+    let now = node_of(st)
+    if now.ino != t.ino || now.dev != t.dev {
+        out.error = .Some("changed since the scan; rescan first")
+        return out
+    }
+    match mode {
+        .Permanent => {
+            if (try std.os.remove_all(t.path)) is .Err(e) { out.error = .Some("${explain(e)}; some contents may already be deleted") }
+        }
+        .Trash => {
+            let cmd = std.sys.command("/usr/bin/trash")
+            std.sys.arg(mut cmd, "-s")
+            std.sys.arg(mut cmd, t.path)
+            match try std.sys.Process.run_status(cmd) {
+                .Ok(r) => {
+                    if still_there(t.path) {
+                        let why = if r.stderr.contains("permission") { "macOS refused permission" } else { "the Trash did not accept it" }
+                        out.error = .Some(why)
+                    }
+                }
+                .Err(_) => { out.error = .Some("could not run /usr/bin/trash") }
+            }
+        }
+    }
+    out
+}

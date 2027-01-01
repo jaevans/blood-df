@@ -1,0 +1,30 @@
+namespace dfviewer
+
+/// Decimal units, matching Finder and Disk Utility.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let names = ["KB", "MB", "GB", "TB", "PB"]
+    let unit: u64 = 1000
+    let i: u64 = 0
+    while i < 4 && bytes / unit >= 1000 {
+        unit *= 1000
+        i += 1
+    }
+    let whole = bytes / unit
+    let tenth = (bytes % unit) * 10 / unit
+    if whole >= 100 { "$whole ${names[i]}" } else { "$whole.$tenth ${names[i]}" }
+}
+
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn when(ns: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), "%Y-%m-%d %H:%M UTC")
+}

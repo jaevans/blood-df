@@ -1,0 +1,117 @@
+namespace dfviewer
+
+priv fn loaded() -> App {
+    let t = Tree.open("/Users/me/work", Node { is_dir: true })
+    let a = t.add(0, "cache", Node { is_dir: true })
+    t.add(a, "blob", Node { disk: 9_000_000, files: 1, ino: 5, dev: 1 })
+    t.add(0, "movie.mov", Node { disk: 4_000_000, files: 1, ino: 6, dev: 1 })
+    t.finish()
+    let app = App { home: "/Users/me", tree: t, size: 1 }
+    app.refresh()
+    app
+}
+
+priv struct Desk {
+    app: App
+    sent: Vec<Msg> = []
+}
+
+priv fn desk_draw(d: Desk, mut v: ui.View<Msg>) { draw(d.app, mut v) }
+
+priv fn desk_on(mut d: Desk, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    d.sent.push(move m)
+    c
+}
+
+priv fn settle(mut w: ui.Scene<Msg>, a: App, mut sh: ui.Window) {
+    w.invalidate()
+    for _ in 0..3 { let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut a: App, mut sh: ui.Window, hub: Hub, name: str, id: ui.Id) needs { std.os.Libc, ui.desktop.Host } {
+    let .Some(r) = w.rect_of(id) else { dbg(name.clone()); assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let desk = Desk { app: std.mem.replace(mut a, App {}) }
+    w.input_with(mut desk, ui.Input.Down { x, y }, desk_draw, desk_on)
+    w.input_with(mut desk, ui.Input.Up { x, y }, desk_draw, desk_on)
+    a = std.mem.replace(mut desk.app, App {})
+    let sink = ui.Cmds.new<Msg>()
+    for m in desk.sent { update(mut a, m.clone(), mut sink, hub) }
+    settle(mut w, a, mut sh)
+}
+
+test "clicks inspect, tick, open and only delete after confirming" {
+    provide { std.os.Libc, ui.desktop.Host.Memory } {
+        let removals = std.sync.Channel.unbounded<Removal>()
+        let scans = std.sync.Channel.unbounded<str>()
+        let asks = std.sync.Channel.unbounded<Ask>()
+        let hub = Hub { walk: std.sync.Shared.new_mutex(ScanState {}), mail: std.sync.Shared.new_mutex(Mail {}), scans: scans.sink(), removals: removals.sink(), asks: asks.sink() }
+        let a = loaded()
+        let w = ui.Scene.new<Msg>(1240.0, 780.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        settle(mut w, a, mut sh)
+
+        let page = ui.key("root").child("page")
+        let rows = page.child("main").child("left").child("rows")
+        let folder = rows.child("entry").index(1)
+        let movie = rows.child("entry").index(3)
+        let actions = page.child("main").child("right").child("inspector").child("actions")
+
+        click(mut w, mut a, mut sh, hub, "folder", folder)
+        assert a.focus == .Some(1)
+        assert a.marked.is_empty()
+        click(mut w, mut a, mut sh, hub, "movie.child('mark')", movie.child("mark"))
+        assert a.marked == [3]
+        assert a.focus == .Some(1)
+        assert a.picked() == [3]
+
+        click(mut w, mut a, mut sh, hub, "actions.child('erase')", actions.child("erase"))
+        assert a.confirm == .Some(.Permanent)
+        assert removals.len() == 0
+        let choice = ui.key("root").child("confirm").child("center").child("middle").child("panel").child("choice")
+        click(mut w, mut a, mut sh, hub, "choice.child('no')", choice.child("no"))
+        assert a.confirm.is_none()
+        assert removals.len() == 0
+
+        click(mut w, mut a, mut sh, hub, "actions.child('erase')", actions.child("erase"))
+        click(mut w, mut a, mut sh, hub, "choice.child('yes')", choice.child("yes"))
+        assert removals.len() == 1
+        let job = removals.try_recv()
+        if job is .Ok(j) {
+            assert j.mode == .Permanent
+            assert j.targets.len() == 1
+            assert j.targets[0].path == "/Users/me/work/movie.mov"
+            assert j.targets[0].ino == 6
+        } else { assert false }
+
+        hub.mail.with_mutex { mut m => m.outcomes.push(Outcome { id: 3, path: "/Users/me/work/movie.mov" }) }
+        let sink = ui.Cmds.new<Msg>()
+        update(mut a, .Tick, mut sink, hub)
+        assert a.tree.nodes[0].disk == 9_000_000
+        assert a.marked.is_empty() && a.confirm.is_none() && !a.busy()
+        settle(mut w, a, mut sh)
+
+        click(mut w, mut a, mut sh, hub, "folder.child('open')", folder.child("open"))
+        assert a.cwd == 1
+        assert a.rows == [2]
+
+        release_hub(move hub)
+        removals.release()
+        scans.release()
+        asks.release()
+    }
+}
+
+test "the model may read picked folders only" {
+    let a = loaded()
+    assert a.compose("q").folders.is_empty()
+    a.focus = .Some(3)
+    assert a.compose("q").folders.is_empty()
+    a.focus = .Some(1)
+    let req = a.compose("why?")
+    assert req.folders == ["/Users/me/work/cache"]
+    assert req.prompt.contains("blob")
+    assert req.prompt.ends_with("Question: why?\n")
+}

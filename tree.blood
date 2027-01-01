@@ -1,0 +1,186 @@
+namespace dfviewer
+
+pub const NONE: u32 = 0xffff_ffffu32
+/// Files below this many allocated bytes are summed into their directory instead of kept as nodes.
+pub const SMALL_FILE: u64 = 65536u64
+
+@derive(Copy)
+pub struct Node {
+    pub parent: u32 = NONE
+    pub first: u32 = NONE
+    pub next: u32 = NONE
+    pub is_dir: bool = false
+    pub unreadable: bool = false
+    pub gone: bool = false
+    pub name_at: u64 = 0
+    pub name_len: u64 = 0
+    /// Allocated bytes; for a directory this includes everything beneath it once `finish` has run.
+    pub disk: u64 = 0
+    pub len: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub ino: u64 = 0
+    pub dev: u64 = 0
+    pub files: u64 = 0
+    pub small_files: u64 = 0
+    pub small_disk: u64 = 0
+}
+
+pub struct Tree {
+    pub root: str = ""
+    pub nodes: Vec<Node> = []
+    pub names: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Tree.open(root: str, move top: Node) -> Tree {
+    let t = Tree { root: root.clone() }
+    top.is_dir = true
+    t.nodes.push(top)
+    t
+}
+
+pub fn Tree.add(mut t: Tree, parent: u32, name: str, move n: Node) -> u32 {
+    let id = t.nodes.len().to_u32()
+    n.parent = parent
+    n.next = t.nodes[parent.to_u64()].first
+    n.name_at = t.names.len()
+    n.name_len = name.len()
+    t.names.push_str(name)
+    t.nodes.push(n)
+    t.nodes[parent.to_u64()].first = id
+    id
+}
+
+pub fn Tree.name(t: Tree, id: u32) -> str {
+    if id == 0u32 { return t.root.clone() }
+    let n = t.nodes[id.to_u64()]
+    std.text.from_utf8_slice(t.names.view_of()[n.name_at..n.name_at + n.name_len]) ?? "?"
+}
+
+pub fn Tree.path(t: Tree, id: u32) -> str {
+    let chain: Vec<u32> = []
+    let at = id
+    while at != 0u32 && at != NONE {
+        chain.push(at)
+        at = t.nodes[at.to_u64()].parent
+    }
+    let out = if t.root == "/" { "" } else { t.root.clone() }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        out.push("/")
+        out.push(t.name(chain[i]))
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// Rolls sizes up into directories. Children always have larger ids than their parent, so one
+/// backwards pass is enough; call it exactly once per scan.
+pub fn Tree.finish(mut t: Tree) {
+    let i = t.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = t.nodes[i]
+        if n.is_dir {
+            n.disk += n.small_disk
+            n.files += n.small_files
+            t.nodes[i] = n
+        }
+        if n.parent != NONE {
+            let p = n.parent.to_u64()
+            t.nodes[p].disk += n.disk
+            t.nodes[p].files += n.files
+            t.nodes[p].len += n.len
+        }
+    }
+}
+
+priv fn bigger_first(t: Tree, a: u32, b: u32) -> Ordering {
+    let x = t.nodes[a.to_u64()].disk
+    let y = t.nodes[b.to_u64()].disk
+    if x > y { .Less } else if x < y { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn Tree.children(t: Tree, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = t.nodes[id.to_u64()].first
+    while at != NONE {
+        let n = t.nodes[at.to_u64()]
+        if !n.gone { out.push(at) }
+        at = n.next
+    }
+    out.sort_by { a, b => bigger_first(t, a, b) }
+    out
+}
+
+/// True when `id` is `top` or lies beneath it.
+pub fn Tree.within(t: Tree, id: u32, top: u32) -> bool {
+    let at = id
+    while at != NONE {
+        if at == top { return true }
+        at = t.nodes[at.to_u64()].parent
+    }
+    false
+}
+
+/// True when `id` or any directory above it has been removed.
+pub fn Tree.is_gone(t: Tree, id: u32) -> bool {
+    let at = id
+    while at != NONE {
+        let n = t.nodes[at.to_u64()]
+        if n.gone { return true }
+        at = n.parent
+    }
+    false
+}
+
+/// The `cap` largest files at or beneath `top`, largest first.
+pub fn Tree.largest_files(t: Tree, top: u32, cap: u64) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let stack: Vec<u32> = [top]
+    while stack.len() > 0 {
+        let id = stack.pop() ?? NONE
+        let at = t.nodes[id.to_u64()].first
+        while at != NONE {
+            let n = t.nodes[at.to_u64()]
+            if !n.gone {
+                if n.is_dir { stack.push(at) } else { found.push(at) }
+            }
+            at = n.next
+        }
+        if found.len() > cap * 64 {
+            found.sort_by { a, b => bigger_first(t, a, b) }
+            found = found.slice(0, cap)
+        }
+    }
+    found.sort_by { a, b => bigger_first(t, a, b) }
+    if found.len() > cap { found.slice(0, cap) } else { found }
+}
+
+/// Drops `id` and subtracts it from every directory above.
+pub fn Tree.remove(mut t: Tree, id: u32) {
+    if id == 0u32 || t.is_gone(id) { return }
+    let gone = t.nodes[id.to_u64()]
+    t.nodes[id.to_u64()].gone = true
+    let at = gone.parent
+    while at != NONE {
+        let p = at.to_u64()
+        t.nodes[p].disk = t.nodes[p].disk.saturating_sub(gone.disk)
+        t.nodes[p].len = t.nodes[p].len.saturating_sub(gone.len)
+        t.nodes[p].files = t.nodes[p].files.saturating_sub(gone.files)
+        at = t.nodes[p].parent
+    }
+}
+
+/// Removes ids whose ancestor is also selected, so nothing is counted or deleted twice.
+pub fn Tree.outermost(t: Tree, ids: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let covered = false
+        for j in 0..ids.len() {
+            if ids[j] != id && t.within(id, ids[j]) { covered = true }
+        }
+        if !covered && !t.is_gone(id) { out.push(id) }
+    }
+    out
+}

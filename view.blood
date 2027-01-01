@@ -1,0 +1,289 @@
+namespace dfviewer
+
+priv const SIDE_W: f32 = 400.0
+priv const BAR_W: f32 = 110.0
+priv const ROW_H: f32 = 30.0
+
+priv fn ink(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font { size_pt: size }, color: .Some(color) })
+}
+
+priv fn accent() -> ui.Color { ui.Color.from_rgb(0x3b82f6, 1.0) }
+
+pub fn counted(n: u64, one: str) -> str {
+    if n == 1 { "1 $one" } else { "${grouped(n)} ${one}s" }
+}
+
+/// The toolkit's own primary button is red, which would read as destructive here.
+priv fn main_button(mut v: ui.View<Msg>, key: str, label: str, off: bool, move msg: Msg) {
+    if off { push_button(mut v, key, label, .Secondary, true, move msg); return }
+    let st = v.style(ui.Style {
+        font: ui.Font { size_pt: 12.0, align: .Center }
+        bg: .Some(accent())
+        color: .Some(ui.Color.from_rgb(0xffffff, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+priv fn push_button(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, off: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled: off }, .Dark, move msg)
+}
+
+priv fn toolbar(a: App, mut v: ui.View<Msg>) {
+    let busy = a.busy()
+    v.row("toolbar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        push_button(mut v, "home", "Home", .Secondary, busy, .ScanPath { path: a.home.clone() })
+        push_button(mut v, "library", "Library", .Secondary, busy, .ScanPath { path: "${a.home}/Library" })
+        push_button(mut v, "apps", "Applications", .Secondary, busy, .ScanPath { path: "/Applications" })
+        push_button(mut v, "disk", "Whole disk", .Secondary, busy, .ScanPath { path: DATA_VOLUME.clone() })
+        push_button(mut v, "choose", "Choose…", .Secondary, busy, .Choose)
+        v.col("pathbox", ui.Box { w: .Fill }) { mut v =>
+            ui.kit.field(mut v, "path", "Folder to scan", a.path, .Dark) { move c => Msg.PathEdit { change: move c } }
+            v.on_key(.Enter, ui.Mods {}, .ScanField)
+        }
+        if a.scanning {
+            push_button(mut v, "stop", "Stop", .Danger, false, .StopScan)
+        } else {
+            main_button(mut v, "scan", "Scan", busy, .ScanField)
+        }
+    }
+}
+
+priv fn crumbs(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let chain: Vec<u32> = []
+    let at = a.cwd
+    while at != NONE {
+        chain.push(at)
+        at = a.tree.nodes[at.to_u64()].parent
+    }
+    v.row("crumbs", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        let sep = ink(mut v, 12.0, t.subtle)
+        let shown = std.num.min(chain.len(), 5)
+        if chain.len() > shown { v.text("more", "…", sep) }
+        for i in 0..shown {
+            let id = chain[shown - 1 - i]
+            if i > 0 { v.text("sep$i", "/", sep) }
+            push_button(mut v, "crumb$i", ui.tokens.fit(a.tree.name(id), 28, .Middle), .Ghost, false, .Open { id })
+        }
+        v.space()
+        ui.kit.segments(mut v, "tabs", ["Folders", "Largest files"], if a.tab is .Folders { 0 } else { 1 }, 220.0, .Dark) { i =>
+            Msg.Show { tab: if i == 0 { .Folders } else { .Largest } }
+        }
+    }
+}
+
+priv fn entry_row(a: App, mut v: ui.View<Msg>, id: u32, most: u64) {
+    let t = ui.Theme.dark()
+    let n = a.tree.nodes[id.to_u64()]
+    let focused = a.focus is .Some(f) && f == id
+    let marked = a.marked.contains(id)
+    let bg = if focused { accent().with_alpha(0.30) } else if marked { accent().with_alpha(0.14) } else { ui.Color.clear() }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if focused { bg } else { t.text.with_alpha(0.06) }), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0), clip_children: true })
+    v.row_at("entry", id.to_u64(), ui.Box { style: st, h: .Fixed { pt: ROW_H }, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(.Focus { id })
+        v.row("mark", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: ROW_H }, align: .Center }) { mut v =>
+            v.on_click(.Mark { id })
+            v.system_symbol("box", if marked { "checkmark.square.fill" } else { "square" }, 20.0, 13.0, 0, .Color { color: if marked { accent() } else { t.subtle } })
+        }
+        let symbol = if n.unreadable { "lock.fill" } else if n.is_dir { "folder.fill" } else { "doc" }
+        v.system_symbol("icon", symbol, 18.0, 13.0, 0, .Color { color: if n.is_dir { accent() } else { t.muted } })
+        let name = if a.tab is .Folders { a.tree.name(id) } else {
+            let full = a.tree.path(id)
+            full[a.tree.root.len()..full.len()].clone()
+        }
+        let name_st = ink(mut v, 13.0, t.text)
+        v.text_box("name", ui.tokens.fit(name, 62, .Middle), .Fill, .Hug, name_st)
+        let dim = v.style(ui.Style { font: ui.Font { size_pt: 11.0, align: .Right, tabular_digits: true }, color: .Some(t.muted) })
+        v.text_box("files", if n.is_dir { counted(n.files, "file") } else { "" }, .Fixed { pt: 96.0 }, .Hug, dim)
+        let track = v.style(ui.Style { bg: .Some(t.text.with_alpha(0.08)), radius: 3.0, clip_children: true })
+        v.row("track", ui.Box { style: track, w: .Fixed { pt: BAR_W }, h: .Fixed { pt: 6.0 } }) { mut v =>
+            let share = if most == 0 { 0.0 } else { (n.disk * 1000 / most).to_f32() / 1000.0 }
+            let fill = v.style(ui.Style { bg: .Some(accent()), radius: 3.0 })
+            v.rect("fill", ui.Box { style: fill, w: .Fixed { pt: BAR_W * share }, h: .Fixed { pt: 6.0 } })
+        }
+        let size_st = v.style(ui.Style { font: ui.Font { size_pt: 13.0, align: .Right, tabular_digits: true }, color: .Some(t.text) })
+        v.text_box("size", human(n.disk), .Fixed { pt: 74.0 }, .Hug, size_st)
+        v.row("open", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: ROW_H }, align: .Center }) { mut v =>
+            if n.is_dir {
+                v.on_click(.Open { id })
+                v.system_symbol("chevron", "chevron.right", 20.0, 11.0, 1, .Color { color: t.muted })
+            }
+        }
+    }
+}
+
+priv fn listing(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let note = ink(mut v, 12.0, t.muted)
+    if a.scanning {
+        v.col("progress", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 28.0, accent())
+            v.text("count", "Scanning… ${grouped(a.seen_files)} files, ${human(a.seen_disk)}", note)
+        }
+        return
+    }
+    if a.tree.nodes.is_empty() {
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("hint", "Pick a folder above to see what is using space.", note) }
+        return
+    }
+    crumbs(a, mut v)
+    let most = if a.rows.is_empty() { 0 } else { a.tree.nodes[a.rows[0].to_u64()].disk }
+    v.scroll("rows", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        for i in 0..std.num.min(a.rows.len(), ROW_CAP) { entry_row(a, mut v, a.rows[i], most) }
+        let here = a.tree.nodes[a.cwd.to_u64()]
+        if a.tab is .Folders {
+            if a.rows.len() > ROW_CAP { v.text("rest", "${grouped(a.rows.len() - ROW_CAP)} smaller items not shown", note) }
+            if here.small_files > 0 { v.text("small", "${grouped(here.small_files)} files under 64 KB here, ${human(here.small_disk)} in total", note) }
+        }
+    }
+}
+
+priv fn inspector(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let ids = a.picked()
+    let head = v.style(ui.Style { font: ui.Font { size_pt: 14.0, face: ui.FACE_MEDIUM, explicit_face: true }, color: .Some(t.text) })
+    let body = ink(mut v, 12.0, t.muted)
+    let card = v.style(ui.Style { bg: .Some(t.surface), radius: 8.0, pad: ui.Insets.all(12.0) })
+    v.col("inspector", ui.Box { style: card, gap: 6.0 }) { mut v =>
+        if ids.is_empty() {
+            v.text("none", "Nothing selected", head)
+            v.text("how", "Click a row to inspect it. Tick boxes to act on several.", body)
+            return
+        }
+        if ids.len() == 1 {
+            let id = ids[0]
+            let n = a.tree.nodes[id.to_u64()]
+            v.text("name", ui.tokens.fit(a.tree.name(id), 46, .Middle), head)
+            v.text("path", a.tree.path(id), body)
+            v.text("disk", "${human(n.disk)} on disk, ${human(n.len)} logical", body)
+            if n.is_dir { v.text("count", "${counted(n.files, "file")} inside", body) }
+            v.text("when", "Modified ${when(n.mtime_ns)}", body)
+            if n.unreadable { v.text("locked", "macOS did not allow reading this folder, so its size is incomplete.", body) }
+            if protected(a.tree.path(id), a.home) is .Some(why) { v.text("guard", "Protected: $why.", body) }
+        } else {
+            v.text("many", "${ids.len()} items, ${human(a.total(ids))}", head)
+            for i in 0..std.num.min(ids.len(), 4) { v.text("item$i", ui.tokens.fit(a.tree.path(ids[i]), 54, .Middle), body) }
+            if ids.len() > 4 { v.text("others", "and ${ids.len() - 4} more", body) }
+        }
+        v.row("actions", ui.Box { gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            let off = a.busy() || (ids.len() == 1 && protected(a.tree.path(ids[0]), a.home).is_some())
+            main_button(mut v, "trash", "Move to Trash", off, .Confirm { mode: .Trash })
+            push_button(mut v, "erase", "Delete permanently", .Danger, off, .Confirm { mode: .Permanent })
+            push_button(mut v, "reveal", "Reveal", .Secondary, false, .Reveal)
+        }
+        if !a.marked.is_empty() {
+            v.row("unmark", ui.Box {}) { mut v => push_button(mut v, "clear", "Clear ticks", .Ghost, a.busy(), .ClearMarks) }
+        }
+    }
+}
+
+priv fn access_note(a: App) -> str {
+    let n: u64 = 0
+    for id in a.picked() { if a.tree.nodes[id.to_u64()].is_dir { n += 1 } }
+    let who = if a.config.backend == "claude" { "Claude" } else { a.config.program.clone() }
+    if a.config.backend != "claude" { return "$who receives the details of the selection." }
+    if n == 0 { "$who sees names and sizes only. Select a folder to let it read inside." } else if n == 1 { "$who can read files inside the selected folder." } else { "$who can read files inside the $n selected folders." }
+}
+
+priv fn bubble(mut v: ui.View<Msg>, i: u64, l: Line) {
+    let t = ui.Theme.dark()
+    let bg = match l.who { .You => accent().with_alpha(0.30), .Model => t.text.with_alpha(0.07), .Note => ui.Color.srgb(200, 80, 60, 0.30) }
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 7.0, pad: ui.Insets.all(9.0) })
+    let words = ink(mut v, 12.5, t.text)
+    v.col_at("line", i, ui.Box { style: st }) { mut v => v.text_box("words", l.text, .Fill, .Hug, words) }
+}
+
+priv fn chat(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let card = v.style(ui.Style { bg: .Some(t.surface), radius: 8.0, pad: ui.Insets.all(12.0) })
+    let note = ink(mut v, 11.0, t.muted)
+    v.col("chat", ui.Box { style: card, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("chathead", ui.Box { align: .Center }) { mut v =>
+            let head = v.style(ui.Style { font: ui.Font { size_pt: 14.0, face: ui.FACE_MEDIUM, explicit_face: true }, color: .Some(t.text) })
+            v.text("title", "Ask about the selection", head)
+            v.space()
+            push_button(mut v, "new", "New chat", .Ghost, a.thinking || a.chat.is_empty(), .NewChat)
+        }
+        v.scroll("log", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            // Newest exchange first, so the latest answer is visible without scrolling.
+            let end = a.chat.len()
+            while end > 0 {
+                let from = end - 1
+                while from > 0 && !(a.chat[from].who is .You) { from -= 1 }
+                for i in from..end { bubble(mut v, i, a.chat[i]) }
+                end = from
+            }
+        }
+        v.text("access", access_note(a), note)
+        v.row("ask", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.col("entrybox", ui.Box { w: .Fill }) { mut v =>
+                ui.kit.field(mut v, "entry", "Can this be cleaned up safely?", a.entry, .Dark) { move c => Msg.ChatEdit { change: move c } }
+                v.on_key(.Enter, ui.Mods {}, .Send)
+            }
+            if a.thinking {
+                ui.kit.spinner(mut v, "busy", 16.0, accent())
+                push_button(mut v, "halt", "Stop", .Danger, false, .StopChat)
+            } else {
+                main_button(mut v, "send", "Ask", a.tree.nodes.is_empty(), .Send)
+            }
+        }
+    }
+}
+
+priv fn confirmation(a: App, mut v: ui.View<Msg>) {
+    let .Some(mode) = a.confirm else { return }
+    let t = ui.Theme.dark()
+    let ids = a.picked()
+    let forever = mode is .Permanent
+    let title = if a.deleting > 0 { "Working…" } else if forever { "Delete permanently?" } else { "Move to Trash?" }
+    ui.kit.dialog(mut v, "confirm", true, title, .Dark, Msg.Cancel) { mut v =>
+        let body = ink(mut v, 13.0, t.text)
+        let dim = ink(mut v, 12.0, t.muted)
+        if a.deleting > 0 {
+            v.text("left", "${counted(a.deleting, "item")} left", body)
+            return
+        }
+        v.text("sum", "${counted(ids.len(), "item")}, ${human(a.total(ids))} on disk", body)
+        for i in 0..std.num.min(ids.len(), 6) { v.text("p$i", ui.tokens.fit(a.tree.path(ids[i]), 60, .Middle), dim) }
+        if ids.len() > 6 { v.text("pmore", "and ${ids.len() - 6} more", dim) }
+        v.text("warn", if forever { "This cannot be undone." } else { "Space is freed only when you empty the Trash." }, body)
+        v.row("choice", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            push_button(mut v, "no", "Cancel", .Secondary, false, .Cancel)
+            if forever { push_button(mut v, "yes", "Delete permanently", .Danger, false, .Delete) } else { main_button(mut v, "yes", "Move to Trash", false, .Delete) }
+        }
+    }
+}
+
+priv fn footer(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let note = ink(mut v, 12.0, t.muted)
+    v.row("footer", ui.Box { gap: 16.0 }) { mut v =>
+        if a.size > 0 { v.text("space", "${human(a.free)} free of ${human(a.size)}", note) }
+        if a.denied > 0 { v.text("denied", "${grouped(a.denied)} folders unreadable (grant Full Disk Access to include them)", note) }
+        v.space()
+        v.text("status", ui.tokens.fit(a.status, 110, .Right), note)
+    }
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let base = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            toolbar(a, mut v)
+            v.row("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                v.col("left", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v => listing(a, mut v) }
+                v.col("right", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 10.0 }) { mut v =>
+                    inspector(a, mut v)
+                    chat(a, mut v)
+                }
+            }
+            footer(a, mut v)
+        }
+        confirmation(a, mut v)
+    }
+}
