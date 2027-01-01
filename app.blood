@@ -3,7 +3,7 @@ namespace dfviewer
 pub const ROW_CAP: u64 = 300
 
 @derive(Copy, Eq)
-pub enum Tab { Folders, Largest }
+pub enum Tab { Folders, Largest, Chart }
 
 pub enum Msg {
     Tick
@@ -17,6 +17,7 @@ pub enum Msg {
     Show { tab: Tab }
     Focus { id: u32 }
     Mark { id: u32 }
+    Hover { index: Option<u64> }
     ClearMarks
     Reveal
     Confirm { mode: Mode }
@@ -44,6 +45,8 @@ pub struct App {
     pub cwd: u32 = 0
     pub tab: Tab = .Folders
     pub rows: Vec<u32> = []
+    pub wedges: Vec<Wedge> = []
+    pub hover: Option<u64> = .None
     pub marked: Vec<u32> = []
     pub focus: Option<u32> = .None
     pub path: ui.TextField = ui.TextField {}
@@ -105,11 +108,15 @@ pub fn App.total(a: App, ids: Vec<u32>) -> u64 {
 pub fn App.busy(a: App) -> bool { a.scanning || a.deleting > 0 }
 
 pub fn App.refresh(mut a: App) {
+    a.hover = .None
+    a.wedges = []
     if a.tree.nodes.is_empty() { a.rows = []; return }
     a.rows = match a.tab {
         .Folders => a.tree.children(a.cwd),
-        .Largest => a.tree.largest_files(a.cwd, ROW_CAP)
+        .Largest => a.tree.largest_files(a.cwd, ROW_CAP),
+        .Chart => []
     }
+    if a.tab is .Chart { a.wedges = a.tree.wedges(a.cwd) }
 }
 
 pub fn describe(a: App, id: u32) -> str {
@@ -304,6 +311,7 @@ pub fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, hub: Hub) needs
             let kept = a.marked.filter { x => x != id }
             if kept.len() == a.marked.len() { a.marked.push(id) } else { a.marked = kept }
         }
+        .Hover { index } => { a.hover = index }
         .ClearMarks => if a.deleting == 0 { a.marked = [] },
         .Reveal => {
             let ids = a.picked()

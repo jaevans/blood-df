@@ -70,8 +70,8 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>) {
             push_button(mut v, "crumb$i", ui.tokens.fit(a.tree.name(id), 28, .Middle), .Ghost, false, .Open { id })
         }
         v.space()
-        ui.kit.segments(mut v, "tabs", ["Folders", "Largest files"], if a.tab is .Folders { 0 } else { 1 }, 220.0, .Dark) { i =>
-            Msg.Show { tab: if i == 0 { .Folders } else { .Largest } }
+        ui.kit.segments(mut v, "tabs", ["Folders", "Largest files", "Chart"], match a.tab { .Folders => 0, .Largest => 1, .Chart => 2 }, 300.0, .Dark) { i =>
+            Msg.Show { tab: if i == 0 { .Folders } else if i == 1 { .Largest } else { .Chart } }
         }
     }
 }
@@ -131,6 +131,7 @@ priv fn listing(a: App, mut v: ui.View<Msg>) {
         return
     }
     crumbs(a, mut v)
+    if a.tab is .Chart { chart(a, mut v); return }
     let most = if a.rows.is_empty() { 0 } else { a.tree.nodes[a.rows[0].to_u64()].disk }
     v.scroll("rows", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
         for i in 0..std.num.min(a.rows.len(), ROW_CAP) { entry_row(a, mut v, a.rows[i], most) }
@@ -151,7 +152,7 @@ priv fn inspector(a: App, mut v: ui.View<Msg>) {
     v.col("inspector", ui.Box { style: card, gap: 6.0 }) { mut v =>
         if ids.is_empty() {
             v.text("none", "Nothing selected", head)
-            v.text("how", "Click a row to inspect it. Tick boxes to act on several.", body)
+            v.text("how", "Click an item to inspect it. Tick several to act on them together.", body)
             return
         }
         if ids.len() == 1 {

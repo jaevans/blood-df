@@ -11,6 +11,7 @@ It is signed for this Mac only, and rebuilding it may mean granting Full Disk Ac
 
 - Click a row to inspect it. Click it again, or its arrow, to open the folder. Tick boxes to act on several items.
 - "Largest files" lists the 300 largest files under the current folder.
+- "Chart" draws the current folder as rings, four levels deep, largest first from twelve o'clock. Click a wedge to inspect it, click it again to open a folder, Cmd-click to tick it, and click the centre to go up. Grey wedges stand for items too small to draw.
 - Sizes are space allocated on disk. Hard links are counted once, symlinks are not followed, and other volumes are skipped. APFS clones are counted in full, so deleting one can free less than shown.
 - Files under 64 KB are summed per folder, not listed.
 - Grant Disk Viewer (or your terminal, if you start it there) Full Disk Access to include folders macOS hides.

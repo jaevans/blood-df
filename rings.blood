@@ -1,0 +1,76 @@
+namespace dfviewer
+
+pub const RINGS: u64 = 4
+/// Narrowest wedge drawn, in turns. It also keeps every ring under the 256 strokes a canvas can
+/// hold, beyond which the toolkit silently drops them.
+pub const MIN_SPAN: f32 = 0.0044
+
+@derive(Copy)
+pub struct Wedge {
+    /// `NONE` for the grey wedge standing in for items too small to draw.
+    pub id: u32 = NONE
+    pub ring: u64 = 0
+    /// Clockwise from twelve o'clock, in turns.
+    pub from: f32 = 0.0
+    pub to: f32 = 0.0
+    /// Position of the top-level ancestor and among siblings, which pick hue and shade.
+    pub family: u64 = 0
+    pub order: u64 = 0
+    pub disk: u64 = 0
+}
+
+priv fn share(part: u64, whole: u64) -> f32 {
+    if whole == 0 { 0.0 } else { (part.to_f64() / whole.to_f64()).to_f32() }
+}
+
+priv fn add_ring(t: Tree, parent: u32, ring: u64, from: f32, span: f32, family: u64, mut out: Vec<Wedge>) {
+    let whole = t.nodes[parent.to_u64()].disk
+    let kids = t.children(parent)
+    let at = from
+    let drawn: u64 = 0
+    for i in 0..kids.len() {
+        let n = t.nodes[kids[i].to_u64()]
+        let w = span * share(n.disk, whole)
+        if w < MIN_SPAN { break }
+        let fam = if ring == 0 { i } else { family }
+        out.push(Wedge { id: kids[i], ring, from: at, to: at + w, family: fam, order: i, disk: n.disk })
+        if n.is_dir && ring + 1 < RINGS { add_ring(t, kids[i], ring + 1, at, w, fam, mut out) }
+        at += w
+        drawn += n.disk
+    }
+    let rest = whole.saturating_sub(drawn)
+    let w = span * share(rest, whole)
+    if w >= MIN_SPAN { out.push(Wedge { ring, from: at, to: at + w, family, disk: rest }) }
+}
+
+/// The wedges for `top` and up to `RINGS` levels beneath it, largest first from twelve o'clock.
+pub fn Tree.wedges(t: Tree, top: u32) -> Vec<Wedge> {
+    let out: Vec<Wedge> = []
+    add_ring(t, top, 0, 0.0, 1.0, 0, mut out)
+    out
+}
+
+/// Inner and outer radius of `ring` in a chart `side` points wide. Rings narrow outwards.
+pub fn ring_band(ring: u64, side: f32) -> (f32, f32) {
+    let edges: [f32; 5] = [0.190, 0.290, 0.370, 0.435, 0.490]
+    (edges[ring] * side + 1.5, edges[ring + 1] * side - 1.5)
+}
+
+pub fn hub_radius(side: f32) -> f32 { side * 0.165 }
+
+@derive(Copy, Eq)
+pub enum Spot { Hub, Wedge { index: u64 }, Nowhere }
+
+pub fn spot_at(ws: Vec<Wedge>, side: f32, x: f32, y: f32) -> Spot {
+    let dx = x - side * 0.5
+    let dy = y - side * 0.5
+    let r = std.f32.hypot(dx, dy)
+    if r <= hub_radius(side) { return .Hub }
+    let turn = std.f32.atan2(dx, 0.0 - dy) / std.f32.TAU
+    if turn < 0.0 { turn += 1.0 }
+    for i in 0..ws.len() {
+        let (lo, hi) = ring_band(ws[i].ring, side)
+        if r >= lo && r <= hi && turn >= ws[i].from && turn < ws[i].to { return .Wedge { index: i } }
+    }
+    .Nowhere
+}

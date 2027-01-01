@@ -30,9 +30,12 @@ priv fn settle(mut w: ui.Scene<Msg>, a: App, mut sh: ui.Window) {
 
 priv fn click(mut w: ui.Scene<Msg>, mut a: App, mut sh: ui.Window, hub: Hub, name: str, id: ui.Id) needs { std.os.Libc, ui.desktop.Host } {
     let .Some(r) = w.rect_of(id) else { dbg(name.clone()); assert false; return }
-    let x = r.x + r.w * 0.5
-    let y = r.y + r.h * 0.5
+    click_at(mut w, mut a, mut sh, hub, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn click_at(mut w: ui.Scene<Msg>, mut a: App, mut sh: ui.Window, hub: Hub, x: f32, y: f32) needs { std.os.Libc, ui.desktop.Host } {
     let desk = Desk { app: std.mem.replace(mut a, App {}) }
+    w.input_with(mut desk, ui.Input.Move { x, y }, desk_draw, desk_on)
     w.input_with(mut desk, ui.Input.Down { x, y }, desk_draw, desk_on)
     w.input_with(mut desk, ui.Input.Up { x, y }, desk_draw, desk_on)
     a = std.mem.replace(mut desk.app, App {})
@@ -96,6 +99,25 @@ test "clicks inspect, tick, open and only delete after confirming" {
         click(mut w, mut a, mut sh, hub, "folder.child('open')", folder.child("open"))
         assert a.cwd == 1
         assert a.rows == [2]
+
+        // Chart: one folder whose only child is the blob, so each ring is a full circle.
+        click(mut w, mut a, mut sh, hub, "crumb0", page.child("main").child("left").child("crumbs").child("crumb0"))
+        assert a.cwd == 0
+        update(mut a, .Show { tab: .Chart }, mut sink, hub)
+        settle(mut w, a, mut sh)
+        assert a.wedges.len() == 2
+        let .Some(disc) = w.rect_of(page.child("main").child("left").child("chart").child("disc")) else { assert false; return }
+        let cx = disc.x + disc.w * 0.5
+        let cy = disc.y + disc.h * 0.5
+        click_at(mut w, mut a, mut sh, hub, cx + disc.w * 0.33, cy)
+        assert a.hover == .Some(1)
+        assert a.focus == .Some(2)
+        click_at(mut w, mut a, mut sh, hub, cx + disc.w * 0.24, cy)
+        assert a.focus == .Some(1)
+        click_at(mut w, mut a, mut sh, hub, cx + disc.w * 0.24, cy)
+        assert a.cwd == 1
+        click_at(mut w, mut a, mut sh, hub, cx, cy)
+        assert a.cwd == 0
 
         release_hub(move hub)
         removals.release()

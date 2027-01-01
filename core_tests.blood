@@ -83,3 +83,52 @@ test "claude only gets read tools, and only with folders" {
     assert v.contains("Read(//Users/me/.ssh/**)")
     assert v[v.len() - 1] == "/x"
 }
+
+test "wedges cover the folder, nest under their parent and group slivers" {
+    let t = Tree.open("/r", folder())
+    let a = t.add(0, "a", folder())
+    t.add(a, "big", file(600))
+    t.add(a, "half", file(150))
+    t.add(0, "b", file(249))
+    t.add(0, "speck", file(1))
+    t.finish()
+    let ws = t.wedges(0)
+    assert ws.len() == 4
+    assert ws[0].id == a && ws[0].ring == 0 && ws[0].from == 0.0
+    assert (ws[0].to - 0.75).abs() < 0.001
+    assert ws[1].ring == 1 && ws[2].ring == 1
+    assert (ws[2].to - ws[0].to).abs() < 0.001
+    assert ws[1].family == ws[0].family && ws[3].family != ws[0].family
+
+    let many = Tree.open("/r", folder())
+    for i in 0..5000 { many.add(0, "f$i", file(10)) }
+    many.finish()
+    let grey = many.wedges(0)
+    assert grey.len() == 1 && grey[0].id == NONE && grey[0].disk == 50_000
+}
+
+test "no ring exceeds the canvas stroke limit" {
+    let t = Tree.open("/r", folder())
+    for i in 0..15 {
+        let d = t.add(0, "d$i", folder())
+        for j in 0..15 {
+            let e = t.add(d, "e$j", folder())
+            for k in 0..3 { t.add(e, "f$k", file(1000)) }
+        }
+    }
+    t.finish()
+    let count: [u64; 4] = [0, 0, 0, 0]
+    for w in t.wedges(0) { count[w.ring] += 1 }
+    assert count[1] == 225
+    for n in count { assert n < 256 }
+}
+
+test "points map to the wedge drawn there" {
+    let ws: Vec<Wedge> = [Wedge { id: 1, ring: 0, from: 0.0, to: 0.5 }, Wedge { id: 2, ring: 0, from: 0.5, to: 1.0 }]
+    let s: f32 = 400.0
+    assert spot_at(ws, s, 200.0, 200.0) == .Hub
+    assert spot_at(ws, s, 295.0, 200.0) == .Wedge { index: 0 }
+    assert spot_at(ws, s, 105.0, 200.0) == .Wedge { index: 1 }
+    assert spot_at(ws, s, 1.0, 1.0) == .Nowhere
+    assert spot_at(ws, s, 340.0, 200.0) == .Nowhere
+}

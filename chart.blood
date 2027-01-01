@@ -1,0 +1,108 @@
+namespace dfviewer
+
+/// The palette of `assets/icon.svg`.
+priv fn family_color(family: u64) -> ui.Color {
+    let hues: [u32; 6] = [0x3b82f6, 0x22b8cf, 0x8b5cf6, 0x10b981, 0xf59e0b, 0xec4899]
+    ui.Color.from_rgb(hues[family % 6], 1.0)
+}
+
+priv fn wedge_color(a: App, i: u64) -> ui.Color {
+    let w = a.wedges[i]
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    let base = if w.id == NONE {
+        ui.Color.from_rgb(0x475569, 1.0)
+    } else {
+        let tint = w.ring.to_f32() * 0.17 + if w.ring > 0 { (w.order % 3).to_f32() * 0.09 } else { 0.0 }
+        ui.Color.mix_srgb(family_color(w.family), white, tint)
+    }
+    let chosen = w.id != NONE && (a.marked.contains(w.id) || (a.focus is .Some(f) && f == w.id))
+    if chosen { white } else if a.hover is .Some(h) && h == i { ui.Color.mix_srgb(base, white, 0.35) } else { base }
+}
+
+/// What the line under the chart says: the hovered wedge, or how to use the chart.
+pub fn chart_caption(a: App) -> str {
+    if a.hover is .Some(h) {
+        if h < a.wedges.len() {
+            let w = a.wedges[h]
+            if w.id == NONE { return "Smaller items, ${human(w.disk)}" }
+            let full = a.tree.path(w.id)
+            let top = a.tree.path(a.cwd)
+            let skip = if top == "/" { 1 } else { top.len() + 1 }
+            return "${ui.tokens.fit(full[skip..full.len()].clone(), 70, .Middle)}, ${human(w.disk)}"
+        }
+    }
+    if a.cwd == 0u32 { "Click to inspect, click again to open, Cmd-click to tick" } else { "Click to inspect, click again to open, Cmd-click to tick, centre to go up" }
+}
+
+priv fn chart_press(a: App, side: f32, x: f32, y: f32, tick: bool) -> ui.Reply<Msg> {
+    match spot_at(a.wedges, side, x, y) {
+        .Hub => if a.cwd == 0u32 { .Take } else { .Send(Msg.Open { id: a.tree.nodes[a.cwd.to_u64()].parent }) },
+        .Wedge { index } => {
+            let id = a.wedges[index].id
+            if id == NONE { .Take } else if tick { .Send(Msg.Mark { id }) } else { .Send(Msg.Focus { id }) }
+        }
+        .Nowhere => .Take
+    }
+}
+
+priv fn chart_hover(a: App, next: Option<u64>) -> ui.Reply<Msg> {
+    if a.hover == next { .Pass } else { .Send(Msg.Hover { index: next }) }
+}
+
+priv fn hub(a: App, mut v: ui.View<Msg>, side: f32) {
+    let d = hub_radius(side) * 2.0
+    let dark = ui.Color.from_rgb(0x10131a, 1.0)
+    let disc = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xe2e8f0, 1.0)), corners: .Capsule })
+    let big = v.style(ui.Style { font: ui.Font { size_pt: 18.0, face: ui.FACE_MEDIUM, explicit_face: true, align: .Center }, color: .Some(dark) })
+    let small = v.style(ui.Style { font: ui.Font { size_pt: 11.0, align: .Center }, color: .Some(dark.with_alpha(0.70)) })
+    v.col("hubwrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("hub", ui.Box { style: disc, w: .Fixed { pt: d }, h: .Fixed { pt: d }, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+            let name = a.tree.name(a.cwd)
+            let parts = name.split("/")
+            let last = parts[parts.len() - 1]
+            v.text("total", human(a.tree.nodes[a.cwd.to_u64()].disk), big)
+            v.text("where", ui.tokens.fit(if last.is_empty() { name } else { last }, 15, .Middle), small)
+        }
+    }
+}
+
+pub fn chart(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let vp = v.vp()
+    // Space left beside the side panel and between the toolbar, tabs, caption and footer.
+    let side = std.f32.max(240.0, std.f32.min(vp.w - 480.0, vp.h - 200.0))
+    let panel = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x2b3344, 1.0), to: ui.Color.from_rgb(0x10131a, 1.0), vertical: true })
+        radius: 22.0
+        squircle: true
+    })
+    let note = v.style(ui.Style { font: ui.Font { size_pt: 12.0, align: .Center }, color: .Some(t.text) })
+    v.col("chart", ui.Box { style: panel, w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        v.stack("disc", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+            for ring in 0..RINGS {
+                let (lo, hi) = ring_band(ring, side)
+                let r = (lo + hi) * 0.5
+                v.canvas_static("ring$ring", ui.Size { w: side, h: side }) { mut c =>
+                    for i in 0..a.wedges.len() {
+                        let w = a.wedges[i]
+                        if w.ring != ring { continue }
+                        let gap = if w.to - w.from > 0.999 { 0.0 } else { std.f32.min(1.2 / r, (w.to - w.from) * std.f32.TAU * 0.2) }
+                        let turn = std.f32.TAU
+                        let quarter = std.f32.PI * 0.5
+                        c.arc(ui.canvas.Pt { x: side * 0.5, y: side * 0.5 }, r, w.from * turn - quarter + gap, w.to * turn - quarter - gap, ui.canvas.StrokeStyle { width: hi - lo, ink: wedge_color(a, i) })
+                    }
+                }
+            }
+            hub(a, mut v, side)
+        }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+            match e.kind {
+                .Down { button, .. } => if button is .Left { chart_press(a, side, e.x, e.y, e.mods.cmd) } else { .Pass },
+                .Move => chart_hover(a, if spot_at(a.wedges, side, e.x, e.y) is .Wedge { index } { .Some(index) } else { .None }),
+                .Leave => chart_hover(a, .None),
+                _ => .Pass
+            }
+        }
+        v.text("caption", chart_caption(a), note)
+    }
+}
