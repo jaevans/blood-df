@@ -34,3 +34,7 @@ Optional settings in `~/.config/dfviewer/config.json`:
 Or any program that takes the prompt on stdin and prints an answer. It runs with your full permissions; the read-only limits above apply to Claude only:
 
     { "backend": "command", "program": "/opt/homebrew/bin/ollama", "args": ["run", "llama3.2"] }
+
+## License
+
+MIT, see [LICENSE](LICENSE).
